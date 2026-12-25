@@ -1,0 +1,5 @@
+#include <windows.h>
+#include "resource.h"
+
+#define FILE_DESCRIPTION "SteadyClock background agent"
+#include "common.rc"

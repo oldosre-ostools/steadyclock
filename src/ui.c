@@ -1,27 +1,17 @@
-/* SteadyClock: timer, alarms, stopwatch and world clock on plain Win32. */
+/* SteadyClock: the interface for timer, alarms, stopwatch and world clock.
+ * Ringing is the agent's job (agent.c); this program only edits the settings
+ * the two share, and can be closed at any time. */
 #include "core.h"
 #include "resource.h"
 #include <windowsx.h>
 #include <commctrl.h>
-#include <shellapi.h>
-#include <shlobj.h>
 #include <shlwapi.h>
-#include <mmsystem.h>
-#include <math.h>
-
-#ifdef __WINE__                         /* missing from Wine's headers */
-HRESULT WINAPI RegisterApplicationRestart(PCWSTR, DWORD);
-#endif
 
 #define APP        L"SteadyClock"
-#define MAIN_CLASS L"SteadyClockMain"
-#define RING_CLASS L"SteadyClockRing"
 #define RUN_KEY    L"Software\\Microsoft\\Windows\\CurrentVersion\\Run"
 
-#define WM_TRAY (WM_APP + 1)
-#define WM_SHOW_MAIN (WM_APP + 2)
 
-enum { T_TICK = 1, T_STOPWATCH, T_SOUND };
+enum { T_TICK = 1, T_STOPWATCH };
 enum { P_TIMER, P_ALARM, P_WATCH, P_WORLD, P_COUNT, P_ALL };
 
 enum {
@@ -30,61 +20,36 @@ enum {
     ID_TSTART, ID_TRESET, ID_TPRESET0,
     ID_ALIST = 1050, ID_AADD, ID_AEDIT, ID_ADEL, ID_ATEST, ID_AAUTO,
     ID_SREAD, ID_SSTART, ID_SRESET,
-    ID_WSEARCHL, ID_WSEARCH, ID_WONLY, ID_WLIST,
-    ID_RTEXT, ID_RSTOP, ID_RSNOOZE5, ID_RSNOOZE10,
-    ID_MOPEN = 1200, ID_MEXIT
+    ID_WSEARCHL, ID_WSEARCH, ID_WONLY, ID_WLIST
 };
 static const int PRESETS[] = { 1, 5, 10, 15, 30, 60 };
 #define NPRESETS 6
 
-#define TIMER_ID 0                      /* alarms are numbered from 1 */
-#define RING_IF_LATE_BY UTC_HOUR        /* older than this: show, don't ring */
-#define SOUND_LIMIT_MS (10 * 60 * 1000)
-#define WAKE_EARLY (30 * UTC_SEC)       /* lets audio devices come back first */
 
 static HINSTANCE g_inst;
-static HWND g_main, g_tab, g_ring;
+static HWND g_main, g_tab;
 static Config g_cfg;
-static wchar_t g_path[MAX_PATH];
-static BOOL g_saveFailed, g_noWake;
+static BOOL g_noWake;
+static LONGLONG g_agentTried;           /* when the agent was last started */
+static BOOL g_agentFailed;
 static UINT g_dpi = 96;
-static HFONT g_font, g_bigFont, g_ringFont, g_ringBtnFont;
+static HFONT g_font, g_bigFont;
 static int g_page;
 static BOOL g_filling;                  /* lists are being filled by code */
-static BOOL g_trayAdded;
-static UINT g_taskbarCreated;
-static HANDLE g_wake;
-static Utc g_wakeFor;
 static struct { HWND h; int page; } g_ctl[64];
 static int g_nctl;
 static Zone *g_zones;
 static int g_nzones;
 
-/* Timer and stopwatch run on a steady counter, so changing the PC's clock
- * does not disturb them. It keeps counting while the PC sleeps. */
-static LONGLONG g_timerEndMs;           /* 0 when not running */
+/* The stopwatch runs on a steady counter, so changing the PC's clock does not
+ * disturb it. The settings hold its state while this program is closed. */
 static LONGLONG g_watchStart, g_watchTotal;
 static BOOL g_watchOn;
 
-typedef struct { int id; BOOL late; wchar_t text[LABEL_LEN + 80]; } RingItem;
-static RingItem g_items[MAX_ALARMS + 1];
-static int g_nitems;
-static BOOL g_sounding;
-static LONGLONG g_soundUntil;
-
-static void tick(void);
+static void refresh_all(void);
 
 static int S(int v) { return MulDiv(v, (int)g_dpi, 96); }
 static HWND ctl(int id) { return GetDlgItem(g_main, id); }
-
-static LONGLONG now_ms(void)
-{
-    static LARGE_INTEGER f;
-    LARGE_INTEGER c;
-    if (!f.QuadPart) QueryPerformanceFrequency(&f);
-    QueryPerformanceCounter(&c);
-    return c.QuadPart / f.QuadPart * 1000 + c.QuadPart % f.QuadPart * 1000 / f.QuadPart;
-}
 
 static void set_text(HWND h, const wchar_t *s)
 {
@@ -93,224 +58,34 @@ static void set_text(HWND h, const wchar_t *s)
     if (lstrcmpW(old, s)) SetWindowTextW(h, s);
 }
 
-static void save(void) { g_saveFailed = !config_save(&g_cfg, g_path); }
+/* ---- the agent and the shared settings ------------------------------- */
 
-/* ---- sound ----------------------------------------------------------- */
-
-static BYTE *g_wav;
-
-static void make_sound(void)
+static void ensure_agent(void)
 {
-    enum { RATE = 44100, N = RATE * 32 / 10 };
-    static const struct { DWORD riff, size, wave, fmt, fmtSize; WORD tag, ch;
-        DWORD rate, bps; WORD align, bits; DWORD data, dataSize; } h = {
-        0x46464952, 36 + N * 2, 0x45564157, 0x20746d66, 16, 1, 1,
-        RATE, RATE * 2, 2, 16, 0x61746164, N * 2 };
-    short *s;
-    int i;
-    g_wav = HeapAlloc(GetProcessHeap(), 0, sizeof h + N * 2);
-    if (!g_wav) return;
-    CopyMemory(g_wav, &h, sizeof h);
-    s = (short *)(g_wav + sizeof h);
-    for (i = 0; i < N; i++) {
-        /* Two rounds of four short two-note beeps, each followed by a rest. */
-        double t = (double)i / RATE, u = fmod(t, 1.6), b = fmod(u, 0.25), env = 0, f;
-        if (u < 1.0 && b < 0.18) {
-            env = b < 0.005 ? b / 0.005 : b > 0.15 ? (0.18 - b) / 0.03 : 1;
-        }
-        f = b < 0.09 ? 880 : 1174.66;
-        s[i] = (short)(env * 14000 * (sin(6.283185307 * f * t) + 0.5 * sin(6.283185307 * 3 * f * t)));
-    }
+    if (FindWindowW(AGENT_CLASS, NULL)) return;
+    g_agentTried = now_ms();
+    g_agentFailed = !launch(AGENT_EXE);
 }
 
-/* Called afresh every few seconds while ringing instead of looping once: if
- * the audio device was missing or changes (headphones, waking up), the next
- * round picks up whatever device is there by then. */
-static void play_sound(void)
+/* Every change goes between edit_begin and edit_end; see store_begin. */
+static BOOL edit_begin(void)
 {
-    if (!g_wav || !waveOutGetNumDevs() ||
-        !PlaySoundW((LPCWSTR)g_wav, NULL, SND_MEMORY | SND_ASYNC | SND_NODEFAULT))
-        MessageBeep(MB_ICONHAND);
+    if (store_begin(&g_cfg)) return TRUE;
+    MessageBoxW(g_main, L"The settings file could not be read, so nothing was changed. Please try again.", APP, MB_ICONWARNING);
+    return FALSE;
 }
 
-static void stop_sound(void)
+static void edit_end(void)
 {
-    if (!g_sounding) return;
-    g_sounding = FALSE;
-    KillTimer(g_main, T_SOUND);
-    PlaySoundW(NULL, NULL, 0);
-    SetThreadExecutionState(ES_CONTINUOUS);
+    BOOL ok = store_end(&g_cfg, TRUE);
+    notify(AGENT_CLASS);
+    ensure_agent();
+    refresh_all();
+    if (!ok)
+        MessageBoxW(g_main, L"The change could not be saved, so it will not take effect. Check that the disk is not full.", APP, MB_ICONWARNING);
 }
 
-/* ---- ringing window -------------------------------------------------- */
-
-static void ring_layout(void)
-{
-    RECT rc;
-    int w, h, bw, bh = S(44), m = S(16);
-    HWND s5 = GetDlgItem(g_ring, ID_RSNOOZE5), s10 = GetDlgItem(g_ring, ID_RSNOOZE10);
-    BOOL snooze = GetWindowLongPtrW(s5, GWL_STYLE) & WS_VISIBLE ? TRUE : FALSE;
-    GetClientRect(g_ring, &rc);
-    w = rc.right; h = rc.bottom;
-    MoveWindow(GetDlgItem(g_ring, ID_RTEXT), m, m, w - 2 * m, h - bh - 3 * m, TRUE);
-    bw = (w - 4 * m) / 3;
-    MoveWindow(s5, m, h - bh - m, bw, bh, TRUE);
-    MoveWindow(s10, 2 * m + bw, h - bh - m, bw, bh, TRUE);
-    MoveWindow(GetDlgItem(g_ring, ID_RSTOP), snooze ? 3 * m + 2 * bw : (w - bw) / 2,
-               h - bh - m, bw, bh, TRUE);
-}
-
-static void ring_refresh(void)
-{
-    wchar_t text[1024] = L"", more[40];
-    int i, shown = 0, lines, w, h;
-    BOOL any = FALSE;
-    POINT pt;
-    MONITORINFO mi = { sizeof mi };
-    RECT rc;
-
-    /* Newest first, so what is ringing now is always visible. */
-    for (i = g_nitems - 1; i >= 0; i--) {
-        if (!g_items[i].late) any = TRUE;
-        if (shown == 5) continue;
-        if (shown++) str_cat(text, 1024, L"\n");
-        str_cat(text, 1024, g_items[i].text);
-    }
-    if (g_nitems > shown) {
-        str_fmt(more, 40, L"\nand %d more", g_nitems - shown);
-        str_cat(text, 1024, more);
-    }
-    lines = shown + (g_nitems > shown);
-    SetWindowTextW(GetDlgItem(g_ring, ID_RTEXT), text);
-    SetWindowTextW(g_ring, any ? APP : L"Missed alarm - " APP);
-    SetWindowTextW(GetDlgItem(g_ring, ID_RSTOP), any ? L"&Stop" : L"&OK");
-    ShowWindow(GetDlgItem(g_ring, ID_RSNOOZE5), any ? SW_SHOWNA : SW_HIDE);
-    ShowWindow(GetDlgItem(g_ring, ID_RSNOOZE10), any ? SW_SHOWNA : SW_HIDE);
-
-    GetCursorPos(&pt);
-    GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY), &mi);
-    SetRect(&rc, 0, 0, S(500), S(120 + 58 * max(lines, 1)));
-    AdjustWindowRectEx(&rc, (DWORD)GetWindowLongPtrW(g_ring, GWL_STYLE), FALSE, WS_EX_TOPMOST);
-    w = rc.right - rc.left; h = rc.bottom - rc.top;
-    /* Shown on top without taking the keyboard, so typing in another program
-     * cannot dismiss the alarm by accident. */
-    SetWindowPos(g_ring, HWND_TOPMOST,
-                 (mi.rcWork.left + mi.rcWork.right - w) / 2,
-                 (mi.rcWork.top + mi.rcWork.bottom - h) / 2, w, h,
-                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    ring_layout();
-}
-
-static void ring_add(int id, const wchar_t *label, Utc due, Utc now)
-{
-    SYSTEMTIME st;
-    wchar_t t[64] = L"", d[64] = L"", span[40];
-    RingItem *r;
-    int i;
-    Utc late = now > due ? now - due : 0;
-
-    for (i = 0; i < g_nitems && g_items[i].id != id; i++) {}
-    if (i < g_nitems) {                         /* replace, and move to newest */
-        MoveMemory(&g_items[i], &g_items[i + 1], (g_nitems - i - 1) * sizeof *g_items);
-        g_nitems--;
-    }
-    r = &g_items[g_nitems++];
-    r->id = id;
-    r->late = late > RING_IF_LATE_BY;
-    if (utc_to_local(due, NULL, &st)) {
-        format_time(&st, t, 64);
-        GetDateFormatW(LOCALE_USER_DEFAULT, 0, &st, L"ddd, MMM d", d, 64);
-    }
-    if (r->late)
-        str_fmt(r->text, ARRAYSIZE(r->text), L"Missed %ls: %ls %ls", label, d, t);
-    else if (late > 2 * UTC_MIN) {
-        format_span(late, span, 40);
-        str_fmt(r->text, ARRAYSIZE(r->text), L"%ls: %ls (%ls ago)", label, t, span);
-    } else
-        str_fmt(r->text, ARRAYSIZE(r->text), L"%ls: %ls", label, t);
-
-    if (!r->late) {
-        g_soundUntil = now_ms() + SOUND_LIMIT_MS;
-        if (!g_sounding) {
-            g_sounding = TRUE;
-            /* Keep the PC awake and turn the screen on until it is answered. */
-            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
-            play_sound();
-            SetTimer(g_main, T_SOUND, 3400, NULL);
-        }
-    }
-    ring_refresh();
-    if (!r->late) {
-        FLASHWINFO f = { sizeof f, g_ring, FLASHW_ALL | FLASHW_TIMERNOFG, 0, 0 };
-        FlashWindowEx(&f);
-    }
-}
-
-static void ring_close(int snoozeMinutes)
-{
-    int i;
-    stop_sound();
-    ShowWindow(g_ring, SW_HIDE);
-    for (i = 0; snoozeMinutes && i < g_nitems; i++) {
-        Utc t = utc_now() + (Utc)snoozeMinutes * UTC_MIN;
-        Alarm *a = alarm_by_id(&g_cfg, g_items[i].id);
-        if (g_items[i].late) continue;
-        if (g_items[i].id == TIMER_ID) g_cfg.timerSnooze = t;
-        else if (a) a->snooze = t;
-    }
-    g_nitems = 0;
-    if (snoozeMinutes) save();
-    tick();
-}
-
-static LRESULT CALLBACK ring_proc(HWND h, UINT m, WPARAM w, LPARAM l)
-{
-    switch (m) {
-    case WM_COMMAND:
-        switch (LOWORD(w)) {
-        case ID_RSTOP: ring_close(0); return 0;
-        case ID_RSNOOZE5: ring_close(5); return 0;
-        case ID_RSNOOZE10: ring_close(10); return 0;
-        }
-        break;
-    case WM_CLOSE: ring_close(0); return 0;
-    case WM_SIZE: if (g_ring) ring_layout(); return 0;
-    case WM_CTLCOLORSTATIC:
-        SetBkColor((HDC)w, GetSysColor(COLOR_WINDOW));
-        SetTextColor((HDC)w, GetSysColor(COLOR_WINDOWTEXT));
-        return (LRESULT)GetSysColorBrush(COLOR_WINDOW);
-    }
-    return DefWindowProcW(h, m, w, l);
-}
-
-static void ring_create(void)
-{
-    static const struct { int id; const wchar_t *text; } b[] = {
-        { ID_RSNOOZE5, L"Snooze &5 min" }, { ID_RSNOOZE10, L"Snooze &10 min" }, { ID_RSTOP, L"&Stop" } };
-    int i;
-    g_ring = CreateWindowExW(WS_EX_TOPMOST, RING_CLASS, APP, WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
-                             0, 0, 100, 100, NULL, NULL, g_inst, NULL);
-    CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_CENTER | SS_NOPREFIX,
-                    0, 0, 0, 0, g_ring, (HMENU)(INT_PTR)ID_RTEXT, g_inst, NULL);
-    for (i = 0; i < 3; i++)
-        CreateWindowExW(0, L"BUTTON", b[i].text, WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                        0, 0, 0, 0, g_ring, (HMENU)(INT_PTR)b[i].id, g_inst, NULL);
-}
-
-/* ---- waking the PC --------------------------------------------------- */
-
-static void arm_wake(Utc now)
-{
-    Utc t = next_event(&g_cfg, NULL);
-    LARGE_INTEGER due;
-    if (!g_wake) return;
-    if (t && t > now + WAKE_EARLY) t -= WAKE_EARLY;
-    if (t == g_wakeFor) return;
-    g_wakeFor = t;
-    if (!t) { CancelWaitableTimer(g_wake); return; }
-    due.QuadPart = (LONGLONG)t;         /* positive = absolute UTC time */
-    SetWaitableTimer(g_wake, &due, 0, NULL, NULL, TRUE);
-}
+/* ---- wake timers setting --------------------------------------------- */
 
 /* True if the current power plan is known to ignore wake timers. */
 static BOOL wake_blocked(void)
@@ -338,35 +113,13 @@ static BOOL wake_blocked(void)
     return e == ERROR_SUCCESS && v != 1;        /* 0 = off, 2 = "important" only */
 }
 
-/* ---- tray icon ------------------------------------------------------- */
-
-static void tray(DWORD msg, const wchar_t *tip)
-{
-    static wchar_t last[128];
-    NOTIFYICONDATAW n = { sizeof n };
-    if (msg == NIM_MODIFY && !lstrcmpW(last, tip)) return;
-    n.hWnd = g_main;
-    n.uID = 1;
-    n.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
-    n.uCallbackMessage = WM_TRAY;
-    n.hIcon = LoadImageW(g_inst, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON,
-                         GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED);
-    if (tip) str_copy(n.szTip, ARRAYSIZE(n.szTip), tip);
-    if (msg == NIM_ADD) {
-        g_trayAdded = Shell_NotifyIconW(NIM_ADD, &n);
-        n.uVersion = NOTIFYICON_VERSION_4;
-        if (g_trayAdded) Shell_NotifyIconW(NIM_SETVERSION, &n);
-    } else Shell_NotifyIconW(msg, &n);
-    if (tip) str_copy(last, 128, tip);
-}
-
 /* ---- start with Windows ---------------------------------------------- */
 
 static void run_command(wchar_t *out, size_t n)
 {
     wchar_t exe[MAX_PATH];
-    GetModuleFileNameW(NULL, exe, MAX_PATH);
-    str_fmt(out, n, L"\"%ls\" /tray", exe);
+    sibling_path(AGENT_EXE, exe, MAX_PATH);
+    str_fmt(out, n, L"\"%ls\"", exe);
 }
 
 static BOOL autostart_get(wchar_t *cmd, DWORD bytes)
@@ -405,57 +158,63 @@ static void timer_set_input(int sec)
     SetDlgItemInt(g_main, ID_TS, sec % 60, FALSE);
 }
 
-static void timer_refresh(void)
+enum { TS_IDLE, TS_RUNNING, TS_PAUSED };
+
+static int timer_state(void)
 {
-    static int lastState = -1;
-    wchar_t s[32];
-    int state = g_timerEndMs ? 1 : g_cfg.timerPausedMs ? 2 : 0, i;
-    LONGLONG ms = state == 1 ? max(g_timerEndMs - now_ms(), 0)
-                : state == 2 ? g_cfg.timerPausedMs : (LONGLONG)timer_input() * 1000;
-    hms((ms + 999) / 1000, s, 32);
-    set_text(ctl(ID_TREAD), s);
-    if (state == lastState) return;
-    lastState = state;
-    set_text(ctl(ID_TSTART), state == 1 ? L"&Pause" : state == 2 ? L"Re&sume" : L"&Start");
-    EnableWindow(ctl(ID_TRESET), state != 0);
-    for (i = ID_TH; i <= ID_TSU; i++) EnableWindow(ctl(i), state == 0);
-    for (i = 0; i < NPRESETS; i++) EnableWindow(ctl(ID_TPRESET0 + i), state == 0);
+    return g_cfg.timerEnd ? TS_RUNNING : g_cfg.timerPausedMs ? TS_PAUSED : TS_IDLE;
 }
 
-static void timer_run(LONGLONG ms)
+static int g_timerShown = -1;           /* the state the buttons were drawn for */
+
+static void timer_refresh(void)
 {
-    g_timerEndMs = now_ms() + ms;
-    g_cfg.timerPausedMs = 0;
-    g_cfg.timerEnd = utc_now() + (Utc)ms * 10000;
-    save();
-    tick();
+    wchar_t s[32];
+    int state = timer_state(), i;
+    Utc now = utc_now();
+    LONGLONG ms = state == TS_RUNNING ? (LONGLONG)(g_cfg.timerEnd > now ? g_cfg.timerEnd - now : 0) / 10000
+                : state == TS_PAUSED ? g_cfg.timerPausedMs : (LONGLONG)timer_input() * 1000;
+    hms((ms + 999) / 1000, s, 32);
+    set_text(ctl(ID_TREAD), s);
+    if (state == g_timerShown) return;
+    g_timerShown = state;
+    set_text(ctl(ID_TSTART), state == TS_RUNNING ? L"&Pause" : state == TS_PAUSED ? L"Re&sume" : L"&Start");
+    EnableWindow(ctl(ID_TRESET), state != TS_IDLE);
+    for (i = ID_TH; i <= ID_TSU; i++) EnableWindow(ctl(i), state == TS_IDLE);
+    for (i = 0; i < NPRESETS; i++) EnableWindow(ctl(ID_TPRESET0 + i), state == TS_IDLE);
 }
 
 static void timer_startstop(void)
 {
-    if (g_timerEndMs) {
-        g_cfg.timerPausedMs = (int)max(g_timerEndMs - now_ms(), 1);
-        g_timerEndMs = 0;
+    int shown = g_timerShown, sec = timer_input();
+    Utc now;
+    if (shown == TS_IDLE && !sec) { MessageBeep(MB_OK); SetFocus(ctl(ID_TM)); return; }
+    if (!edit_begin()) return;
+    now = utc_now();
+    /* If it finished just as Pause was clicked, do not start it again. */
+    if (timer_state() == shown) switch (shown) {
+    case TS_RUNNING:
+        g_cfg.timerPausedMs = g_cfg.timerEnd > now ? (int)((g_cfg.timerEnd - now) / 10000) : 0;
+        if (!g_cfg.timerPausedMs) g_cfg.timerPausedMs = 1;
         g_cfg.timerEnd = 0;
-        save();
-        tick();
-    } else if (g_cfg.timerPausedMs) {
-        timer_run(g_cfg.timerPausedMs);
-    } else {
-        int sec = timer_input();
-        if (!sec) { MessageBeep(MB_OK); SetFocus(ctl(ID_TM)); return; }
+        break;
+    case TS_PAUSED:
+        g_cfg.timerEnd = now + (Utc)g_cfg.timerPausedMs * 10000;
+        g_cfg.timerPausedMs = 0;
+        break;
+    default:
         g_cfg.timerSeconds = sec;
-        timer_run((LONGLONG)sec * 1000);
+        g_cfg.timerEnd = now + (Utc)sec * UTC_SEC;
     }
+    edit_end();
 }
 
 static void timer_reset(void)
 {
-    g_timerEndMs = 0;
+    if (!edit_begin()) return;
     g_cfg.timerEnd = 0;
     g_cfg.timerPausedMs = 0;
-    save();
-    tick();
+    edit_end();
     SetFocus(ctl(ID_TSTART));
 }
 
@@ -479,6 +238,15 @@ static void watch_timer(void)
         KillTimer(g_main, T_STOPWATCH);
 }
 
+/* Remembered, so the stopwatch keeps counting while this window is closed. */
+static void watch_save(void)
+{
+    if (!store_begin(&g_cfg)) return;
+    g_cfg.watchTotalMs = (ULONGLONG)g_watchTotal;
+    g_cfg.watchStart = g_watchOn ? utc_now() - (Utc)(now_ms() - g_watchStart) * 10000 : 0;
+    store_end(&g_cfg, TRUE);
+}
+
 static void watch_startstop(void)
 {
     LONGLONG t = now_ms();
@@ -488,23 +256,10 @@ static void watch_startstop(void)
     set_text(ctl(ID_SSTART), g_watchOn ? L"&Stop" : L"&Start");
     watch_timer();
     watch_refresh();
+    watch_save();
 }
 
 /* ---- alarms page ----------------------------------------------------- */
-
-/* now = 0 leaves out the "(in ...)" part. */
-static void when_text(Utc t, Utc now, wchar_t *out, size_t n)
-{
-    SYSTEMTIME st;
-    wchar_t d[64], c[64], span[40];
-    if (!t || !utc_to_local(t, NULL, &st)) { out[0] = 0; return; }
-    GetDateFormatW(LOCALE_USER_DEFAULT, 0, &st, L"ddd, MMM d", d, 64);
-    format_time(&st, c, 64);
-    str_fmt(out, n, L"%ls, %ls", d, c);
-    if (!now) return;
-    format_span(t > now ? t - now : 0, span, 40);
-    str_fmt(out, n, L"%ls, %ls (in %ls)", d, c, span);
-}
 
 static void list_set(HWND lv, int row, int col, const wchar_t *s)
 {
@@ -553,9 +308,9 @@ static void alarms_refresh(void)
         format_days(a->days, s, 160);   list_set(lv, i, 1, s);
         list_set(lv, i, 2, a->label);
         if (a->snooze) {
-            when_text(a->snooze, 0, w, 140);
+            format_when(a->snooze, 0, w, 140);
             str_fmt(s, 160, L"Snoozed: %ls", w);
-        } else if (a->next) when_text(a->next, 0, s, 160);
+        } else if (a->next) format_when(a->next, 0, s, 160);
         else str_copy(s, 160, L"Off");
         list_set(lv, i, 3, s);
         if (!ListView_GetCheckState(lv, i) != !a->on) ListView_SetCheckState(lv, i, a->on);
@@ -636,27 +391,27 @@ static void alarm_edit(int id)
     if (a) copy = *a;
     if (DialogBoxParamW(g_inst, MAKEINTRESOURCEW(IDD_ALARM), g_main, alarm_dlg, (LPARAM)&copy) != IDOK) return;
 
-    /* The alarm may have rung while the dialog was open: look it up again. */
+    if (!edit_begin()) return;
+    /* The agent may have changed the alarm while the dialog was open. */
     a = id ? alarm_by_id(&g_cfg, id) : &g_cfg.alarms[g_cfg.count++];
-    if (!a) return;
+    if (!a) { store_end(&g_cfg, FALSE); return; }
     if (!id) id = copy.id = g_cfg.nextId++;
     copy.on = TRUE;
-    copy.next = copy.snooze = copy.lastDue = 0;
+    copy.snooze = copy.lastDue = 0;
+    copy.next = alarm_next(&copy, utc_now(), NULL);
     *a = copy;
     alarms_sort(&g_cfg);
-    tick();
-    save();
-    alarms_refresh();
+    edit_end();
     for (i = 0; i < g_cfg.count; i++)
         if (g_cfg.alarms[i].id == id) {
             ListView_SetItemState(ctl(ID_ALIST), i, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
             ListView_EnsureVisible(ctl(ID_ALIST), i, FALSE);
         }
-    if (!g_cfg.askedAutostart) {
+    if (!g_cfg.askedAutostart && edit_begin()) {
         g_cfg.askedAutostart = TRUE;
-        save();
+        edit_end();
         if (!autostart_get(NULL, 0) &&
-            MessageBoxW(g_main, L"Alarms can only ring while " APP L" is running.\n\n"
+            MessageBoxW(g_main, L"Alarms are rung by a small background program, SteadyClockAgent.\n\n"
                         L"Start it automatically when you sign in, so alarms still work after a restart?",
                         APP, MB_YESNO | MB_ICONQUESTION) == IDYES)
             CheckDlgButton(g_main, ID_AAUTO, autostart_set(TRUE));
@@ -665,15 +420,16 @@ static void alarm_edit(int id)
 
 static void alarm_delete(void)
 {
-    Alarm *a = alarm_by_id(&g_cfg, alarm_selected());
-    int i;
-    if (!a || MessageBoxW(g_main, L"Delete this alarm?", APP, MB_YESNO | MB_ICONQUESTION) != IDYES) return;
-    i = (int)(a - g_cfg.alarms);
-    MoveMemory(a, a + 1, (g_cfg.count - i - 1) * sizeof *a);
-    g_cfg.count--;
-    tick();
-    save();
-    alarms_refresh();
+    int i, id = alarm_selected();
+    Alarm *a;
+    if (!id || MessageBoxW(g_main, L"Delete this alarm?", APP, MB_YESNO | MB_ICONQUESTION) != IDYES || !edit_begin()) return;
+    a = alarm_by_id(&g_cfg, id);
+    if (a) {
+        i = (int)(a - g_cfg.alarms);
+        MoveMemory(a, a + 1, (g_cfg.count - i - 1) * sizeof *a);
+        g_cfg.count--;
+    }
+    edit_end();
 }
 
 /* ---- world page ------------------------------------------------------ */
@@ -745,92 +501,62 @@ static void world_fill(void)
 static BOOL world_pin(int zone, BOOL on)
 {
     const wchar_t *key = g_zones[zone].tz.TimeZoneKeyName;
-    int i = pin_index(key);
+    int i;
+    if (!edit_begin()) return FALSE;
+    i = pin_index(key);
     if (on && i < 0) {
-        if (g_cfg.pinCount >= MAX_PINS) return FALSE;
+        if (g_cfg.pinCount >= MAX_PINS) { store_end(&g_cfg, FALSE); return FALSE; }
         str_copy(g_cfg.pins[g_cfg.pinCount++], ZONE_LEN, key);
     } else if (!on && i >= 0) {
         g_cfg.pinCount--;
         MoveMemory(g_cfg.pins[i], g_cfg.pins[i + 1], (g_cfg.pinCount - i) * sizeof g_cfg.pins[0]);
     }
-    save();
+    edit_end();
     return TRUE;
 }
 
-/* ---- heartbeat ------------------------------------------------------- */
+/* ---- keeping the display current ------------------------------------- */
 
-static void status_refresh(Utc now)
+static void status_refresh(void)
 {
     const Alarm *a;
-    wchar_t s[300], w[140], tip[128];
-    Utc t = next_event(&g_cfg, &a);
+    wchar_t s[300], w[140];
+    Utc now = utc_now(), t = next_event(&g_cfg, &a);
+    const wchar_t *warn = L"";
     if (t) {
-        when_text(t, now, w, 140);
-        str_fmt(s, 300, L"Next: %ls%ls%ls", a ? (a->label[0] ? a->label : L"Alarm") : L"Timer", L" - ", w);
+        format_when(t, now, w, 140);
+        str_fmt(s, 300, L"Next: %ls - %ls", a ? (a->label[0] ? a->label : L"Alarm") : L"Timer", w);
     } else str_copy(s, 300, L"No alarms set.");
     set_text(ctl(ID_STATUS), s);
-    str_fmt(tip, 128, APP L"\n%ls", s);
-    if (g_trayAdded) tray(NIM_MODIFY, tip);
-    else tray(NIM_ADD, tip);            /* the taskbar may not have been ready */
-    set_text(ctl(ID_WARN),
-        g_saveFailed ? L"Settings could not be saved. Changes will be lost when " APP L" closes."
-        : t && g_noWake ? L"If the PC sleeps, alarms ring late: \"Allow wake timers\" is off in the power plan." : L"");
+
+    if (g_agentFailed)
+        warn = L"Alarms will not ring: SteadyClockAgent.exe is missing from this program's folder, or was blocked.";
+    else if (now_ms() - g_agentTried > 5000 && !FindWindowW(AGENT_CLASS, NULL))
+        warn = L"Alarms will not ring: the agent was closed. Open " APP L" again to restart it.";
+    else if (t && g_noWake)
+        warn = L"If the PC sleeps, alarms ring late: \"Allow wake timers\" is off in the power plan.";
+    set_text(ctl(ID_WARN), warn);
 }
 
-/* Runs four times a second and after anything changes. It compares due times
- * with the clock instead of counting on a callback at the exact moment, so
- * nothing is lost to sleep, clock changes or a busy PC. */
+static void refresh_all(void)
+{
+    alarms_refresh();
+    timer_refresh();
+    status_refresh();
+}
+
+/* Runs four times a second while this window exists. */
 static void tick(void)
 {
-    static Due due[MAX_ALARMS];
     static Utc lastMinute;
-    static int lastCount = -1;
-    static Utc lastNext;
-    Utc now = utc_now(), minute;
-    int i, n = alarms_update(&g_cfg, now, NULL, due, MAX_ALARMS);
-    BOOL changed = n > 0;
-
-    if (g_timerEndMs) {
-        LONGLONG left = g_timerEndMs - now_ms();
-        Utc end = left > 0 ? now + (Utc)left * 10000 : now;
-        if (left <= 0) {
-            g_timerEndMs = 0;
-            g_cfg.timerEnd = 0;
-            ring_add(TIMER_ID, L"Timer finished", now - (Utc)(-left) * 10000, now);
-            changed = TRUE;
-        } else if (end > g_cfg.timerEnd + UTC_SEC || end + UTC_SEC < g_cfg.timerEnd) {
-            g_cfg.timerEnd = end;       /* the PC's clock was changed */
-            changed = TRUE;
-        }
-    }
-    if (g_cfg.timerSnooze && g_cfg.timerSnooze <= now) {
-        Utc d = g_cfg.timerSnooze;
-        g_cfg.timerSnooze = 0;
-        ring_add(TIMER_ID, L"Timer finished", d, now);
-        changed = TRUE;
-    }
-    for (i = 0; i < n; i++)
-        ring_add(due[i].id, due[i].label[0] ? due[i].label : L"Alarm", due[i].due, now);
-
-    arm_wake(now);
-    minute = now / UTC_MIN;
+    Utc minute = utc_now() / UTC_MIN;
+    timer_refresh();
+    status_refresh();
     if (minute != lastMinute) {
         lastMinute = minute;
         g_noWake = wake_blocked();
         world_times();
-        changed = TRUE;
     }
-    if (g_cfg.count != lastCount || next_event(&g_cfg, NULL) != lastNext) {
-        lastCount = g_cfg.count;
-        lastNext = next_event(&g_cfg, NULL);
-        changed = TRUE;
-    }
-    if (changed) {
-        alarms_refresh();
-        save();
-    }
-    timer_refresh();
-    status_refresh(now);
 }
 
 /* ---- main window ----------------------------------------------------- */
@@ -993,21 +719,16 @@ static HFONT make_font(int px, int weight)
 
 static void set_fonts(void)
 {
-    HFONT old[4] = { g_font, g_bigFont, g_ringFont, g_ringBtnFont };
+    HFONT old[2] = { g_font, g_bigFont };
     int i;
     g_font = make_font(14, FW_NORMAL);
     g_bigFont = make_font(84, FW_LIGHT);
-    g_ringFont = make_font(24, FW_SEMIBOLD);
-    g_ringBtnFont = make_font(16, FW_NORMAL);
     for (i = 0; i < g_nctl; i++) {
         int id = GetDlgCtrlID(g_ctl[i].h);
         SendMessageW(g_ctl[i].h, WM_SETFONT,
                      (WPARAM)(id == ID_TREAD || id == ID_SREAD ? g_bigFont : g_font), TRUE);
     }
-    SendDlgItemMessageW(g_ring, ID_RTEXT, WM_SETFONT, (WPARAM)g_ringFont, TRUE);
-    for (i = ID_RSTOP; i <= ID_RSNOOZE10; i++)
-        SendDlgItemMessageW(g_ring, i, WM_SETFONT, (WPARAM)g_ringBtnFont, TRUE);
-    for (i = 0; i < 4; i++) if (old[i]) DeleteObject(old[i]);
+    for (i = 0; i < 2; i++) if (old[i]) DeleteObject(old[i]);
 }
 
 static void show_page(int page)
@@ -1048,30 +769,6 @@ static void draw_readout(const DRAWITEMSTRUCT *d)
     DeleteDC(mem);
 }
 
-static void quit(void)
-{
-    if (next_event(&g_cfg, NULL) &&
-        MessageBoxW(IsWindowVisible(g_main) ? g_main : NULL,
-                    L"Alarms and timers will not ring while " APP L" is closed.\n\nExit anyway?",
-                    APP, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND) != IDYES)
-        return;
-    DestroyWindow(g_main);
-}
-
-static void tray_menu(int x, int y)
-{
-    HMENU m = CreatePopupMenu();
-    int cmd;
-    AppendMenuW(m, MF_STRING, ID_MOPEN, L"&Open " APP);
-    AppendMenuW(m, MF_STRING, ID_MEXIT, L"E&xit");
-    SetMenuDefaultItem(m, ID_MOPEN, FALSE);
-    SetForegroundWindow(g_main);        /* or the menu would not close itself */
-    cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, 0, g_main, NULL);
-    DestroyMenu(m);
-    if (cmd == ID_MOPEN) show_main();
-    if (cmd == ID_MEXIT) quit();
-}
-
 static void on_command(int id, int code)
 {
     HWND f;
@@ -1095,7 +792,7 @@ static void on_command(int id, int code)
     case ID_AADD: alarm_edit(0); break;
     case ID_AEDIT: alarm_edit(alarm_selected()); break;
     case ID_ADEL: alarm_delete(); break;
-    case ID_ATEST: if (!g_sounding) play_sound(); break;
+    case ID_ATEST: sound_play(); break;
     case ID_AAUTO:
         if (!autostart_set(IsDlgButtonChecked(g_main, ID_AAUTO)))
             MessageBoxW(g_main, L"Windows did not allow that setting to be changed.", APP, MB_ICONWARNING);
@@ -1106,11 +803,14 @@ static void on_command(int id, int code)
         g_watchTotal = 0;
         g_watchStart = now_ms();
         watch_refresh();
+        watch_save();
         break;
     case ID_WSEARCH: if (code == EN_CHANGE) world_fill(); break;
     case ID_WONLY:
-        g_cfg.onlyPinned = IsDlgButtonChecked(g_main, ID_WONLY);
-        save();
+        if (edit_begin()) {
+            g_cfg.onlyPinned = IsDlgButtonChecked(g_main, ID_WONLY);
+            edit_end();
+        }
         world_fill();
         break;
     }
@@ -1137,13 +837,14 @@ static LRESULT on_notify(NMHDR *n)
             g_filling = FALSE;
         }
         if (n->idFrom == ID_ALIST) {
-            Alarm *a = alarm_by_id(&g_cfg, (int)lv->lParam);
-            if (check && a) {
-                a->on = on;
-                a->next = a->snooze = 0;
-                tick();
-                save();
-                alarms_refresh();
+            if (check && edit_begin()) {
+                Alarm *a = alarm_by_id(&g_cfg, (int)lv->lParam);
+                if (a) {
+                    a->on = on;
+                    a->snooze = 0;
+                    a->next = on ? alarm_next(a, utc_now(), NULL) : 0;
+                }
+                edit_end();
             }
             alarm_buttons();
         }
@@ -1153,31 +854,18 @@ static LRESULT on_notify(NMHDR *n)
 
 static LRESULT CALLBACK main_proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
-    if (m == g_taskbarCreated && m) {   /* Explorer restarted: put the icon back */
-        g_trayAdded = FALSE;
-        tick();
-        return 0;
-    }
     switch (m) {
     case WM_TIMER:
         if (w == T_TICK) tick();
         else if (w == T_STOPWATCH) watch_refresh();
-        else if (w == T_SOUND) {
-            if (now_ms() < g_soundUntil) play_sound();
-            else stop_sound();          /* the window stays until answered */
-        }
         return 0;
-    case WM_POWERBROADCAST:
-        if (w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND) {
-            g_wakeFor = 0;
-            tick();
-        }
-        return TRUE;
+    case WM_SETTINGS_CHANGED:           /* the agent rang or moved something */
+        if (store_begin(&g_cfg)) store_end(&g_cfg, FALSE);
+        refresh_all();
+        return 0;
     case WM_TIMECHANGE:
-        g_wakeFor = 0;
-        tick();
         world_times();
-        alarms_refresh();
+        refresh_all();
         return 0;
     case WM_COMMAND: on_command(LOWORD(w), HIWORD(w)); return 0;
     case WM_NOTIFY: return on_notify((NMHDR *)l);
@@ -1202,30 +890,12 @@ static LRESULT CALLBACK main_proc(HWND h, UINT m, WPARAM w, LPARAM l)
         set_fonts();
         SetWindowPos(h, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
         layout();
-        if (IsWindowVisible(g_ring)) ring_refresh();
         return 0;
     }
-    case WM_TRAY:
-        if (LOWORD(l) == NIN_SELECT || LOWORD(l) == NIN_KEYSELECT) show_main();
-        else if (LOWORD(l) == WM_CONTEXTMENU) tray_menu(GET_X_LPARAM(w), GET_Y_LPARAM(w));
-        return 0;
-    case WM_SHOW_MAIN: show_main(); return 0;
-    case WM_CLOSE:
-        if (!g_cfg.explainedTray) {
-            g_cfg.explainedTray = TRUE;
-            save();
-            MessageBoxW(h, APP L" keeps running so your alarms can ring. Its icon is near the clock on the taskbar "
-                        L"(it may be behind the ^ arrow).\n\nTo close it completely, right-click the icon and choose Exit.",
-                        APP, MB_ICONINFORMATION);
-        }
-        ShowWindow(h, SW_HIDE);
-        watch_timer();
-        return 0;
-    case WM_ENDSESSION: if (w) save(); return 0;
+    case WM_SHOW_MAIN: ensure_agent(); show_main(); return 0;
     case WM_DESTROY:
-        stop_sound();
-        tray(NIM_DELETE, NULL);
-        save();
+        if (g_watchOn) watch_save();
+        sound_stop();
         PostQuitMessage(0);
         return 0;
     }
@@ -1234,33 +904,30 @@ static LRESULT CALLBACK main_proc(HWND h, UINT m, WPARAM w, LPARAM l)
 
 /* ---- startup --------------------------------------------------------- */
 
-static void find_settings(void)
-{
-    wchar_t dir[MAX_PATH];
-    if (SHGetFolderPathW(NULL, CSIDL_APPDATA | CSIDL_FLAG_CREATE, NULL, 0, dir) != S_OK)
-        GetTempPathW(MAX_PATH, dir);
-    str_cat(dir, MAX_PATH, L"\\" APP);
-    CreateDirectoryW(dir, NULL);
-    str_fmt(g_path, MAX_PATH, L"%ls\\settings.ini", dir);
-}
-
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR args, int show)
 {
     INITCOMMONCONTROLSEX icc = { sizeof icc, ICC_LISTVIEW_CLASSES | ICC_TAB_CLASSES | ICC_UPDOWN_CLASS | ICC_DATE_CLASSES | ICC_STANDARD_CLASSES };
     WNDCLASSEXW wc = { sizeof wc };
-    BOOL hidden = StrStrIW(args, L"/tray") != NULL;
     wchar_t old[MAX_PATH + 16], cmd[MAX_PATH + 16];
     RECT r;
     MSG msg;
     (void)prev; (void)show;
 
     g_inst = inst;
+    store_init(NULL);
+    /* Until version 1.1 this program did the ringing itself and was started at
+     * sign-in with /tray. Hand that over to the agent. */
+    if (StrStrIW(args, L"/tray")) {
+        if (autostart_get(old, sizeof old)) autostart_set(TRUE);
+        ensure_agent();
+        return 0;
+    }
     CreateMutexW(NULL, FALSE, L"Local\\SteadyClockRunning");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         HWND other = NULL;
         int i;
-        for (i = 0; !hidden && !other && i < 20; i++) {
-            other = FindWindowW(MAIN_CLASS, NULL);
+        for (i = 0; !other && i < 20; i++) {
+            other = FindWindowW(UI_CLASS, NULL);
             if (!other) Sleep(100);
         }
         if (other) {
@@ -1273,29 +940,25 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR args, int show)
     }
 
     InitCommonControlsEx(&icc);
-    find_settings();
-    config_load(&g_cfg, g_path);
+    if (!store_begin(&g_cfg)) {
+        MessageBoxW(NULL, L"The settings file could not be read. Please try again in a moment.", APP, MB_ICONWARNING);
+        return 1;
+    }
+    store_end(&g_cfg, FALSE);
     g_nzones = zones_load(&g_zones);
-    make_sound();
-    g_wake = CreateWaitableTimerW(NULL, TRUE, NULL);
-    g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
 
     wc.hInstance = inst;
     wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
     wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(IDI_APP));
     wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
     wc.lpfnWndProc = main_proc;
-    wc.lpszClassName = MAIN_CLASS;
-    RegisterClassExW(&wc);
-    wc.lpfnWndProc = ring_proc;
-    wc.lpszClassName = RING_CLASS;
+    wc.lpszClassName = UI_CLASS;
     RegisterClassExW(&wc);
 
-    g_main = CreateWindowExW(0, MAIN_CLASS, APP, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+    g_main = CreateWindowExW(0, UI_CLASS, APP, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                              CW_USEDEFAULT, CW_USEDEFAULT, 100, 100, NULL, NULL, inst, NULL);
     if (!g_main) return 1;
     g_dpi = GetDpiForWindow(g_main);
-    ring_create();
     create_controls();
     set_fonts();
     timer_set_input(g_cfg.timerSeconds);
@@ -1306,29 +969,30 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR args, int show)
     SetWindowPos(g_main, NULL, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     show_page(P_TIMER);
 
-    /* If the program was moved since, point the sign-in entry at its new home. */
+    /* If the programs were moved since, point the sign-in entry at the new place. */
     if (autostart_get(old, sizeof old)) {
         run_command(cmd, ARRAYSIZE(cmd));
         if (lstrcmpiW(old, cmd)) autostart_set(TRUE);
         CheckDlgButton(g_main, ID_AAUTO, TRUE);
     }
-    /* Windows restarts the program if it crashes or an update reboots the PC. */
-    RegisterApplicationRestart(L"/tray", 0);
-
-    /* Pick up a timer that was running when the program last closed. */
-    if (g_cfg.timerEnd) {
-        LONGLONG left = ((LONGLONG)g_cfg.timerEnd - (LONGLONG)utc_now()) / 10000;
-        g_timerEndMs = now_ms() + min(left, 359999999);
-        if (!g_timerEndMs) g_timerEndMs = -1;
+    if (g_cfg.watchStart || g_cfg.watchTotalMs) {
+        g_watchTotal = (LONGLONG)g_cfg.watchTotalMs;
+        if (g_cfg.watchStart) {
+            g_watchOn = TRUE;
+            g_watchStart = now_ms() - (LONGLONG)(utc_now() - g_cfg.watchStart) / 10000;
+            set_text(ctl(ID_SSTART), L"&Stop");
+        }
+        watch_refresh();
     }
-    if (!hidden) show_main();
+    ensure_agent();
+    show_main();
     SetTimer(g_main, T_TICK, 250, NULL);
+    refresh_all();
     tick();
     SetFocus(ctl(ID_TSTART));
 
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
-        HWND top = GetAncestor(msg.hwnd, GA_ROOT);
-        if (top && (top == g_main || top == g_ring) && IsDialogMessageW(top, &msg)) continue;
+        if (IsDialogMessageW(g_main, &msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }

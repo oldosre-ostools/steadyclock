@@ -2,9 +2,6 @@
 #include <commctrl.h>
 #include "resource.h"
 
-IDI_APP ICON "app.ico"
-1 24 "app.manifest"
-
 IDD_ALARM DIALOGEX 50, 50, 250, 144
 STYLE DS_MODALFRAME | DS_SHELLFONT | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "Alarm"
@@ -30,22 +27,5 @@ BEGIN
     PUSHBUTTON      "Cancel", IDCANCEL, 190, 121, 50, 15
 END
 
-1 VERSIONINFO
-FILEVERSION 1,0,0,0
-PRODUCTVERSION 1,0,0,0
-BEGIN
-    BLOCK "StringFileInfo"
-    BEGIN
-        BLOCK "040904B0"
-        BEGIN
-            VALUE "FileDescription", "SteadyClock"
-            VALUE "ProductName", "SteadyClock"
-            VALUE "FileVersion", "1.0.0"
-            VALUE "ProductVersion", "1.0.0"
-        END
-    END
-    BLOCK "VarFileInfo"
-    BEGIN
-        VALUE "Translation", 0x409, 1200
-    END
-END
+#define FILE_DESCRIPTION "SteadyClock"
+#include "common.rc"

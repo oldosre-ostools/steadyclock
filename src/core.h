@@ -1,5 +1,5 @@
-/* Scheduling, time-zone and settings logic. No windows are created here, so
- * all of it can be exercised by tests/test_core.c. */
+/* Shared by the agent and the interface: scheduling, settings, small helpers.
+ * No windows are created here, so tests/test_core.c can exercise it. */
 #ifndef CORE_H
 #define CORE_H
 
@@ -45,8 +45,10 @@ typedef struct {
     Utc      timerEnd;              /* running timer's end, 0 if not running */
     int      timerPausedMs;         /* time left on a paused timer, else 0 */
     Utc      timerSnooze;
+    Utc      watchStart;            /* stopwatch: 0 when stopped */
+    ULONGLONG watchTotalMs;         /* time from earlier runs */
     BOOL     onlyPinned;
-    BOOL     askedAutostart, explainedTray;
+    BOOL     askedAutostart;
     int      pinCount;
     wchar_t  pins[MAX_PINS][ZONE_LEN]; /* registry key names of time zones */
 } Config;
@@ -79,8 +81,41 @@ void format_days(unsigned days, wchar_t *out, size_t n);
 void format_time(const SYSTEMTIME *local, wchar_t *out, size_t n);
 void format_span(Utc span, wchar_t *out, size_t n);          /* "2 h 5 min" */
 
+/* "Fri, Dec 25, 7:00 AM (in 2 h 5 min)"; now = 0 leaves out the last part. */
+void format_when(Utc t, Utc now, wchar_t *out, size_t n);
+
 void config_load(Config *c, const wchar_t *path);
 BOOL config_save(const Config *c, const wchar_t *path);
+
+/* Both programs edit one settings file. Every change is made as
+ *     if (store_begin(&c)) { change c; store_end(&c, TRUE); notify(other); }
+ * store_begin locks out the other program and picks up its latest changes, so
+ * neither can overwrite the other's work. It fails, leaving c alone, if the
+ * file is there but cannot be read. path = NULL means the user's own file. */
+void store_init(const wchar_t *path);
+BOOL store_begin(Config *c);
+BOOL store_end(Config *c, BOOL save);
+
+#define AGENT_CLASS L"SteadyClockAgent"
+#define UI_CLASS    L"SteadyClockMain"
+#ifdef __WINE__
+#define AGENT_EXE   L"steadyclock-agent.exe.so"
+#define UI_EXE      L"steadyclock.exe.so"
+#else
+#define AGENT_EXE   L"SteadyClockAgent.exe"
+#define UI_EXE      L"SteadyClock.exe"
+#endif
+#define WM_SHOW_MAIN        (WM_APP + 2)
+#define WM_SETTINGS_CHANGED (WM_APP + 3)
+void notify(const wchar_t *windowClass);
+void sibling_path(const wchar_t *file, wchar_t *out, size_t n);
+BOOL launch(const wchar_t *file);       /* starts a program from our folder */
+
+/* A steady counter that ignores clock changes and keeps going in sleep. */
+LONGLONG now_ms(void);
+
+void sound_play(void);                  /* one round of the alarm, about 3 s */
+void sound_stop(void);
 
 typedef struct {
     DYNAMIC_TIME_ZONE_INFORMATION tz;

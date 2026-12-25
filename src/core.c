@@ -2,6 +2,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <shlobj.h>
 
 /* ---- strings --------------------------------------------------------- */
 
@@ -220,6 +221,20 @@ void format_span(Utc span, wchar_t *out, size_t n)
     else        str_fmt(out, n, L"%d min", m);
 }
 
+/* now = 0 leaves out the "(in ...)" part. */
+void format_when(Utc t, Utc now, wchar_t *out, size_t n)
+{
+    SYSTEMTIME st;
+    wchar_t d[64], c[64], span[40];
+    if (!t || !utc_to_local(t, NULL, &st)) { out[0] = 0; return; }
+    GetDateFormatW(LOCALE_USER_DEFAULT, 0, &st, L"ddd, MMM d", d, 64);
+    format_time(&st, c, 64);
+    str_fmt(out, n, L"%ls, %ls", d, c);
+    if (!now) return;
+    format_span(t > now ? t - now : 0, span, 40);
+    str_fmt(out, n, L"%ls, %ls (in %ls)", d, c, span);
+}
+
 /* ---- settings -------------------------------------------------------- */
 
 static int get_int(const wchar_t *sec, const wchar_t *key, int def, int lo, int hi,
@@ -254,14 +269,15 @@ void config_load(Config *c, const wchar_t *path)
     wchar_t sec[32];
 
     ZeroMemory(c, sizeof *c);
-    c->nextId = 1;
     c->timerSeconds   = get_int(L"general", L"timer", 300, 1, 359999, path);
     c->timerEnd       = get_utc(L"general", L"timerEnd", path);
     c->timerPausedMs  = get_int(L"general", L"timerPausedMs", 0, 0, 359999999, path);
     c->timerSnooze    = get_utc(L"general", L"timerSnooze", path);
+    c->watchStart     = get_utc(L"general", L"watchStart", path);
+    c->watchTotalMs   = get_utc(L"general", L"watchTotalMs", path);
     c->onlyPinned     = get_int(L"general", L"onlyPinned", 0, 0, 1, path);
     c->askedAutostart = get_int(L"general", L"askedAutostart", 0, 0, 1, path);
-    c->explainedTray  = get_int(L"general", L"explainedTray", 0, 0, 1, path);
+    c->nextId         = get_int(L"general", L"nextId", 1, 1, 0x7FFFFFFF, path);
 
     n = get_int(L"general", L"alarms", 0, 0, MAX_ALARMS, path);
     for (i = 0; i < n; i++) {
@@ -270,11 +286,14 @@ void config_load(Config *c, const wchar_t *path)
         a->hour = get_int(sec, L"hour", -1, 0, 23, path);
         a->minute = get_int(sec, L"minute", -1, 0, 59, path);
         if (a->hour < 0 || a->minute < 0) { ZeroMemory(a, sizeof *a); continue; }
-        a->id = c->nextId++;
+        a->id = get_int(sec, L"id", 0, 1, 0x7FFFFFFE, path);
+        if (!a->id || alarm_by_id(c, a->id) != NULL) a->id = c->nextId;
+        if (a->id >= c->nextId) c->nextId = a->id + 1;
         a->days = (unsigned)get_int(sec, L"days", 0, 0, ALL_DAYS, path);
         a->on = get_int(sec, L"on", 1, 0, 1, path);
         a->next = get_utc(sec, L"next", path);
         a->snooze = get_utc(sec, L"snooze", path);
+        a->lastDue = get_utc(sec, L"lastDue", path);
         get_text(sec, L"label", a->label, LABEL_LEN, path);
         c->count++;
     }
@@ -304,12 +323,13 @@ BOOL config_save(const Config *c, const wchar_t *path)
     /* U+FEFF marks the file as UTF-16, which keeps any language's labels. */
     PUT(L"\xFEFF[general]\r\ntimer=%d\r\ntimerEnd=%I64u\r\ntimerPausedMs=%d\r\ntimerSnooze=%I64u\r\n",
         c->timerSeconds, c->timerEnd, c->timerPausedMs, c->timerSnooze);
-    PUT(L"onlyPinned=%d\r\naskedAutostart=%d\r\nexplainedTray=%d\r\nalarms=%d\r\n",
-        c->onlyPinned, c->askedAutostart, c->explainedTray, c->count);
+    PUT(L"watchStart=%I64u\r\nwatchTotalMs=%I64u\r\n", c->watchStart, c->watchTotalMs);
+    PUT(L"onlyPinned=%d\r\naskedAutostart=%d\r\nnextId=%d\r\nalarms=%d\r\n",
+        c->onlyPinned, c->askedAutostart, c->nextId, c->count);
     for (i = 0; i < c->count; i++) {
         const Alarm *a = &c->alarms[i];
-        PUT(L"[alarm%d]\r\nhour=%d\r\nminute=%d\r\ndays=%u\r\non=%d\r\nnext=%I64u\r\nsnooze=%I64u\r\nlabel=\"%ls\"\r\n",
-            i, a->hour, a->minute, a->days, a->on, a->next, a->snooze, a->label);
+        PUT(L"[alarm%d]\r\nid=%d\r\nhour=%d\r\nminute=%d\r\ndays=%u\r\non=%d\r\nnext=%I64u\r\nsnooze=%I64u\r\nlastDue=%I64u\r\nlabel=\"%ls\"\r\n",
+            i, a->id, a->hour, a->minute, a->days, a->on, a->next, a->snooze, a->lastDue, a->label);
     }
     PUT(L"[zones]\r\ncount=%d\r\n", c->pinCount);
     for (i = 0; i < c->pinCount; i++) PUT(L"zone%d=\"%ls\"\r\n", i, c->pins[i]);
@@ -327,100 +347,112 @@ BOOL config_save(const Config *c, const wchar_t *path)
     return ok && MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
 }
 
-/* ---- time zones ------------------------------------------------------ */
+/* ---- sharing the settings between the two programs ------------------- */
 
-/* Windows names zones after only a few cities, so give the search box more. */
-static const struct { const wchar_t *key, *places; } PLACES[] = {
-    { L"Hawaiian Standard Time", L"Honolulu" },
-    { L"Alaskan Standard Time", L"Anchorage Juneau" },
-    { L"Pacific Standard Time", L"Los Angeles San Francisco San Diego Seattle Portland Las Vegas Vancouver California PST PDT" },
-    { L"US Mountain Standard Time", L"Phoenix Tucson" },
-    { L"Mountain Standard Time", L"Denver Salt Lake City Boise Calgary Edmonton Colorado MST MDT" },
-    { L"Central Standard Time", L"Chicago Dallas Houston Austin Minneapolis New Orleans Winnipeg Texas CST CDT" },
-    { L"Eastern Standard Time", L"New York Boston Washington Atlanta Miami Philadelphia Detroit Toronto Montreal Ottawa Florida EST EDT" },
-    { L"Atlantic Standard Time", L"Halifax Bermuda" },
-    { L"E. South America Standard Time", L"Sao Paulo Rio de Janeiro Brazil" },
-    { L"Argentina Standard Time", L"Buenos Aires" },
-    { L"GMT Standard Time", L"UK England Scotland Wales Ireland Portugal Britain BST" },
-    { L"Romance Standard Time", L"France Spain Belgium Denmark Barcelona" },
-    { L"W. Europe Standard Time", L"Germany Netherlands Italy Switzerland Austria Norway Sweden Zurich Frankfurt Munich Hamburg Milan Oslo Luxembourg" },
-    { L"Central Europe Standard Time", L"Hungary Czech Slovakia Slovenia Serbia" },
-    { L"Central European Standard Time", L"Poland Croatia Bosnia" },
-    { L"FLE Standard Time", L"Finland Ukraine Estonia Latvia Lithuania Bulgaria Kiev" },
-    { L"GTB Standard Time", L"Greece Romania" },
-    { L"Turkey Standard Time", L"Ankara Turkiye" },
-    { L"South Africa Standard Time", L"Johannesburg Cape Town Durban" },
-    { L"W. Central Africa Standard Time", L"Lagos Nigeria" },
-    { L"E. Africa Standard Time", L"Kenya Ethiopia Addis Ababa" },
-    { L"Arabian Standard Time", L"Dubai UAE Emirates" },
-    { L"Arab Standard Time", L"Saudi Arabia Qatar Doha" },
-    { L"Pakistan Standard Time", L"Lahore" },
-    { L"India Standard Time", L"Bangalore Bengaluru Hyderabad IST" },
-    { L"Bangladesh Standard Time", L"Bangladesh" },
-    { L"SE Asia Standard Time", L"Thailand Vietnam Indonesia Ho Chi Minh Saigon" },
-    { L"China Standard Time", L"Shanghai Shenzhen Guangzhou" },
-    { L"Singapore Standard Time", L"Malaysia Philippines Manila" },
-    { L"Tokyo Standard Time", L"Japan Kyoto JST" },
-    { L"Korea Standard Time", L"South Korea" },
-    { L"AUS Eastern Standard Time", L"Australia Victoria New South Wales" },
-    { L"W. Australia Standard Time", L"Australia" },
-    { L"New Zealand Standard Time", L"NZ Christchurch" },
-};
+static wchar_t s_path[MAX_PATH];
+static HANDLE s_lock;
+static BOOL s_loaded;
+static FILETIME s_time;
+static ULONGLONG s_index;
 
-static int __cdecl cmp_zone(const void *x, const void *y)
+void store_init(const wchar_t *path)
 {
-    const Zone *a = x, *b = y;
-    if (a->tz.Bias != b->tz.Bias) return a->tz.Bias > b->tz.Bias ? -1 : 1;
-    return lstrcmpiW(a->display, b->display);
+    wchar_t dir[MAX_PATH];
+    s_loaded = FALSE;
+    if (!s_lock) s_lock = CreateMutexW(NULL, FALSE, L"Local\\SteadyClockSettings");
+    if (path) { str_copy(s_path, MAX_PATH, path); return; }
+    if (SHGetFolderPathW(NULL, CSIDL_APPDATA | CSIDL_FLAG_CREATE, NULL, 0, dir) != S_OK)
+        GetTempPathW(MAX_PATH, dir);
+    str_cat(dir, MAX_PATH, L"\\SteadyClock");
+    CreateDirectoryW(dir, NULL);
+    str_fmt(s_path, MAX_PATH, L"%ls\\settings.ini", dir);
 }
 
-int zones_load(Zone **out)
+/* Reads the file if it is not the one last seen. Every save makes a new file,
+ * so its index changes even when two saves share a time stamp. */
+static BOOL store_load(Config *c, BOOL seenOnly)
 {
-    static const wchar_t root[] =
-        L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Time Zones\\";
-    DYNAMIC_TIME_ZONE_INFORMATION tz;
-    Zone *z;
-    DWORD i;
-    int n = 0, cap = 256;
-    size_t k;
-
-    *out = NULL;
-    z = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, cap * sizeof *z);
-    if (!z) return 0;
-    for (i = 0; n < cap && EnumDynamicTimeZoneInformation(i, &tz) == ERROR_SUCCESS; i++) {
-        wchar_t path[256];
-        HKEY key;
-        z[n].tz = tz;
-        str_fmt(path, 256, L"%ls%ls", root, tz.TimeZoneKeyName);
-        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_READ, &key) == ERROR_SUCCESS) {
-            DWORD size = sizeof z[n].display;
-            if (RegLoadMUIStringW(key, L"MUI_Display", z[n].display, size, NULL, 0, NULL) != ERROR_SUCCESS
-                || !z[n].display[0]) {
-                size = sizeof z[n].display;
-                if (RegGetValueW(key, NULL, L"Display", RRF_RT_REG_SZ, NULL,
-                                 z[n].display, &size) != ERROR_SUCCESS)
-                    z[n].display[0] = 0;
-            }
-            RegCloseKey(key);
-        }
-        if (!z[n].display[0]) str_copy(z[n].display, 160, tz.TimeZoneKeyName);
-        z[n].places = L"";
-        for (k = 0; k < sizeof PLACES / sizeof *PLACES; k++)
-            if (!lstrcmpiW(PLACES[k].key, tz.TimeZoneKeyName)) z[n].places = PLACES[k].places;
-        n++;
+    BY_HANDLE_FILE_INFORMATION fi;
+    ULONGLONG index;
+    BOOL ok;
+    HANDLE f = CreateFileW(s_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) {
+        DWORD e = GetLastError();
+        if (e != ERROR_FILE_NOT_FOUND && e != ERROR_PATH_NOT_FOUND) return FALSE;
+        if (!s_loaded && !seenOnly) config_load(c, s_path);     /* defaults */
+        s_loaded = TRUE;
+        return TRUE;
     }
-    qsort(z, n, sizeof *z, cmp_zone);
-    *out = z;
-    return n;
+    ok = GetFileInformationByHandle(f, &fi);
+    if (ok) {
+        index = ((ULONGLONG)fi.nFileIndexHigh << 32) | fi.nFileIndexLow;
+        if (!seenOnly && (!s_loaded || index != s_index || CompareFileTime(&fi.ftLastWriteTime, &s_time)))
+            config_load(c, s_path);
+        s_index = index;
+        s_time = fi.ftLastWriteTime;
+        s_loaded = TRUE;
+    }
+    CloseHandle(f);
+    return ok;
 }
 
-static BOOL contains(const wchar_t *hay, const wchar_t *needle)
+BOOL store_begin(Config *c)
 {
-    return FindStringOrdinal(FIND_FROMSTART, hay, -1, needle, -1, TRUE) >= 0;
+    DWORD r = WaitForSingleObject(s_lock, 3000);
+    if (r != WAIT_OBJECT_0 && r != WAIT_ABANDONED) return FALSE;
+    /* An unreadable file must not be mistaken for an empty one, or the next
+     * save would wipe every alarm. */
+    if (store_load(c, FALSE)) return TRUE;
+    ReleaseMutex(s_lock);
+    return FALSE;
 }
 
-BOOL zone_matches(const Zone *z, const wchar_t *s)
+BOOL store_end(Config *c, BOOL save)
 {
-    return !*s || contains(z->display, s) || contains(z->places, s) ||
-           contains(z->tz.TimeZoneKeyName, s) || contains(z->tz.DaylightName, s);
+    BOOL ok = TRUE;
+    if (save) {
+        ok = config_save(c, s_path);
+        if (ok) store_load(c, TRUE);
+    }
+    ReleaseMutex(s_lock);
+    return ok;
+}
+
+void notify(const wchar_t *windowClass)
+{
+    HWND h = FindWindowW(windowClass, NULL);
+    if (h) PostMessageW(h, WM_SETTINGS_CHANGED, 0, 0);
+}
+
+void sibling_path(const wchar_t *file, wchar_t *out, size_t n)
+{
+    wchar_t *p;
+    GetModuleFileNameW(NULL, out, (DWORD)n);
+    out[n - 1] = 0;
+    for (p = out + lstrlenW(out); p > out && p[-1] != '\\'; p--) {}
+    *p = 0;
+    str_cat(out, n, file);
+}
+
+BOOL launch(const wchar_t *file)
+{
+    wchar_t exe[MAX_PATH], cmd[MAX_PATH + 3];
+    STARTUPINFOW si = { sizeof si };
+    PROCESS_INFORMATION pi;
+    sibling_path(file, exe, MAX_PATH);
+    str_fmt(cmd, MAX_PATH + 3, L"\"%ls\"", exe);
+    if (!CreateProcessW(exe, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) return FALSE;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return TRUE;
+}
+
+LONGLONG now_ms(void)
+{
+    static LARGE_INTEGER f;
+    LARGE_INTEGER c;
+    if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    return c.QuadPart / f.QuadPart * 1000 + c.QuadPart % f.QuadPart * 1000 / f.QuadPart;
 }

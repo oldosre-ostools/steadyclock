@@ -129,7 +129,8 @@ static void test_config(void)
     C.alarms[0].next = 134000000000000000ULL;
     C.alarms[1].on = FALSE; C.alarms[1].snooze = 1234567890123ULL;
     C.timerSeconds = 90; C.timerEnd = 42; C.timerPausedMs = 777; C.timerSnooze = 9;
-    C.onlyPinned = C.askedAutostart = C.explainedTray = TRUE;
+    C.watchStart = 11; C.watchTotalMs = 5000000000ULL; C.alarms[0].lastDue = 7; C.nextId = 40; C.alarms[1].id = 25;
+    C.onlyPinned = C.askedAutostart = TRUE;
     lstrcpyW(C.pins[C.pinCount++], L"Tokyo Standard Time");
     CHECK(config_save(&C, path));
     config_load(&r, path);
@@ -138,7 +139,9 @@ static void test_config(void)
     CHECK(r.alarms[0].next == C.alarms[0].next && r.alarms[1].snooze == C.alarms[1].snooze);
     CHECK(!lstrcmpW(r.alarms[0].label, C.alarms[0].label));
     CHECK(r.timerSeconds == 90 && r.timerEnd == 42 && r.timerPausedMs == 777 && r.timerSnooze == 9);
-    CHECK(r.onlyPinned && r.askedAutostart && r.explainedTray);
+    CHECK(r.onlyPinned && r.askedAutostart);
+    CHECK(r.watchStart == 11 && r.watchTotalMs == 5000000000ULL && r.alarms[0].lastDue == 7);
+    CHECK(r.nextId == 40 && r.alarms[0].id == 1 && r.alarms[1].id == 25);
     CHECK(r.pinCount == 1 && !lstrcmpW(r.pins[0], L"Tokyo Standard Time"));
 
     /* The largest possible settings file must fit in the save buffer. */
@@ -162,6 +165,42 @@ static void test_config(void)
     WritePrivateProfileStringW(L"alarm1", L"minute", L"5", path);
     config_load(&r, path);
     CHECK(r.count == 1 && r.alarms[0].hour == 5);
+    DeleteFileW(path);
+}
+
+/* Two copies of the settings, as the agent and the interface hold them. The
+ * second "program" is played by writing the file directly. */
+static void test_store(void)
+{
+    wchar_t dir[MAX_PATH], path[MAX_PATH];
+    static Config mine, other;
+    HANDLE h;
+    GetTempPathW(MAX_PATH, dir);
+    GetTempFileNameW(dir, L"sc", 0, path);
+    DeleteFileW(path);
+    store_init(path);
+    CHECK(store_begin(&mine) && mine.timerSeconds == 300);            /* first run */
+    mine.timerSeconds = 10;
+    CHECK(store_end(&mine, TRUE));
+
+    config_load(&other, path);                                        /* other adds an alarm */
+    other.alarms[0].id = other.nextId++; other.alarms[0].hour = 8; other.count = 1;
+    CHECK(config_save(&other, path));
+    CHECK(store_begin(&mine) && mine.count == 1);                     /* seen before editing */
+    mine.timerSeconds = 20;
+    CHECK(store_end(&mine, TRUE));
+    config_load(&other, path);
+    CHECK(other.count == 1 && other.alarms[0].hour == 8 && other.timerSeconds == 20);
+
+    mine.timerSeconds = 99;                                           /* unchanged file: memory kept */
+    CHECK(store_begin(&mine) && mine.timerSeconds == 99);
+    CHECK(store_end(&mine, FALSE));
+
+    h = CreateFileW(path, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL); /* locked by, say, a virus scanner */
+    CHECK(h != INVALID_HANDLE_VALUE && !store_begin(&mine) && mine.count == 1);
+    CloseHandle(h);
+    CHECK(store_begin(&mine) && mine.count == 1);
+    CHECK(store_end(&mine, FALSE));
     DeleteFileW(path);
 }
 
@@ -203,7 +242,7 @@ int main(void)
     const Zone *e = find(z, n, L"Eastern Standard Time");
     if (!e) { printf("FAIL: Eastern Standard Time not found among %d zones\n", n); return 1; }
     NY = e->tz;
-    test_days(); test_dst(); test_update(); test_config(); test_zones(z, n);
+    test_days(); test_dst(); test_update(); test_config(); test_store(); test_zones(z, n);
     printf("%d checks, %d failed (%d time zones)\n", checks, failed, n);
     return failed != 0;
 }
