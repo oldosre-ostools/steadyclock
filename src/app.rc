@@ -1,0 +1,51 @@
+#include <windows.h>
+#include <commctrl.h>
+#include "resource.h"
+
+IDI_APP ICON "app.ico"
+1 24 "app.manifest"
+
+IDD_ALARM DIALOGEX 50, 50, 250, 144
+STYLE DS_MODALFRAME | DS_SHELLFONT | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Alarm"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT           "&Time:", -1, 10, 12, 30, 9
+    CONTROL         "", IDC_TIME, "SysDateTimePick32", DTS_TIMEFORMAT | WS_TABSTOP, 44, 9, 70, 14
+    LTEXT           "&Name:", -1, 10, 32, 30, 9
+    EDITTEXT        IDC_LABEL, 44, 29, 196, 14, ES_AUTOHSCROLL
+    LTEXT           "Ring on:", -1, 10, 52, 30, 9
+    AUTOCHECKBOX    "S&un", IDC_DAY0,     44, 51, 28, 11
+    AUTOCHECKBOX    "&Mon", IDC_DAY0 + 1, 72, 51, 28, 11
+    AUTOCHECKBOX    "Tu&e", IDC_DAY0 + 2, 100, 51, 28, 11
+    AUTOCHECKBOX    "&Wed", IDC_DAY0 + 3, 128, 51, 28, 11
+    AUTOCHECKBOX    "T&hu", IDC_DAY0 + 4, 156, 51, 28, 11
+    AUTOCHECKBOX    "&Fri", IDC_DAY0 + 5, 184, 51, 28, 11
+    AUTOCHECKBOX    "&Sat", IDC_DAY0 + 6, 212, 51, 28, 11
+    PUSHBUTTON      "Every &day", IDC_EVERYDAY, 44, 68, 52, 14
+    PUSHBUTTON      "Wee&kdays", IDC_WEEKDAYS, 100, 68, 52, 14
+    PUSHBUTTON      "Weeke&nds", IDC_WEEKENDS, 156, 68, 52, 14
+    LTEXT           "", IDC_HINT, 44, 90, 196, 20
+    DEFPUSHBUTTON   "Save", IDOK, 134, 121, 50, 15
+    PUSHBUTTON      "Cancel", IDCANCEL, 190, 121, 50, 15
+END
+
+1 VERSIONINFO
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "SteadyClock"
+            VALUE "ProductName", "SteadyClock"
+            VALUE "FileVersion", "1.0.0"
+            VALUE "ProductVersion", "1.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
