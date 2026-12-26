@@ -13,6 +13,9 @@ Win32. Nothing to install, no network access. It is two small programs:
 
 - **Timer**: counts down, then rings. Can be paused.
 - **Alarms**: up to 64, each on any set of weekdays, or once if none is ticked.
+- **Sounds**: harp, chimes, daybreak, music box, marimba or plain beeps, plus the
+  alarm sounds that come with Windows. Chosen on the Alarms page; used for
+  timers too.
 - **Stopwatch**: start, stop, reset.
 - **World clock**: every time zone Windows knows, searchable. Tick the ones you
   want to keep, then use "Only show ticked".

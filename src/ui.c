@@ -11,14 +11,14 @@
 #define RUN_KEY    L"Software\\Microsoft\\Windows\\CurrentVersion\\Run"
 
 
-enum { T_TICK = 1, T_STOPWATCH };
+enum { T_TICK = 1, T_STOPWATCH, T_PREVIEW };
 enum { P_TIMER, P_ALARM, P_WATCH, P_WORLD, P_COUNT, P_ALL };
 
 enum {
     ID_TAB = 1000, ID_STATUS, ID_WARN,
     ID_TREAD, ID_TH, ID_TM, ID_TS, ID_THU, ID_TMU, ID_TSU, ID_THL, ID_TML, ID_TSL,
     ID_TSTART, ID_TRESET, ID_TPRESET0,
-    ID_ALIST = 1050, ID_AADD, ID_AEDIT, ID_ADEL, ID_ATEST, ID_AAUTO,
+    ID_ALIST = 1050, ID_AADD, ID_AEDIT, ID_ADEL, ID_APLAY, ID_ASOUNDL, ID_ASOUND, ID_AAUTO,
     ID_SREAD, ID_SSTART, ID_SRESET,
     ID_WSEARCHL, ID_WSEARCH, ID_WONLY, ID_WLIST
 };
@@ -317,6 +317,45 @@ static void alarms_refresh(void)
     }
     g_filling = FALSE;
     alarm_buttons();
+}
+
+/* ---- choice of sound ------------------------------------------------- */
+
+static BOOL g_previewing;
+
+static void fill_sounds(HWND combo)
+{
+    wchar_t key[SOUND_LEN], name[40];
+    int i;
+    for (i = 0; sound_choice(i, key, SOUND_LEN, name, 40); i++) {
+        SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)name);
+        if (!i || !lstrcmpiW(key, g_cfg.sound)) SendMessageW(combo, CB_SETCURSEL, i, 0);
+    }
+}
+
+static void preview_stop(void)
+{
+    KillTimer(g_main, T_PREVIEW);
+    sound_stop();
+    g_previewing = FALSE;
+    set_text(ctl(ID_APLAY), L"&Play");
+}
+
+static void preview(void)
+{
+    SetTimer(g_main, T_PREVIEW, sound_play(g_cfg.sound), NULL);
+    g_previewing = TRUE;
+    set_text(ctl(ID_APLAY), L"Sto&p");
+}
+
+static void sound_pick(void)
+{
+    wchar_t key[SOUND_LEN], name[40];
+    int i = (int)SendDlgItemMessageW(g_main, ID_ASOUND, CB_GETCURSEL, 0, 0);
+    if (i < 0 || !sound_choice(i, key, SOUND_LEN, name, 40) || !edit_begin()) return;
+    str_copy(g_cfg.sound, SOUND_LEN, key);
+    edit_end();
+    preview();
 }
 
 static unsigned dlg_days(HWND d)
@@ -628,7 +667,9 @@ static void create_controls(void)
     add(P_ALARM, L"BUTTON", L"&Add...", btn, 0, ID_AADD);
     add(P_ALARM, L"BUTTON", L"&Edit...", btn, 0, ID_AEDIT);
     add(P_ALARM, L"BUTTON", L"&Delete", btn, 0, ID_ADEL);
-    add(P_ALARM, L"BUTTON", L"&Test sound", btn, 0, ID_ATEST);
+    add(P_ALARM, L"STATIC", L"S&ound:", SS_LEFT, 0, ID_ASOUNDL);
+    fill_sounds(add(P_ALARM, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, ID_ASOUND));
+    add(P_ALARM, L"BUTTON", L"&Play", btn, 0, ID_APLAY);
     add(P_ALARM, L"BUTTON", L"Start &when I sign in, so alarms work after a restart", btn | BS_AUTOCHECKBOX, 0, ID_AAUTO);
 
     add(P_WATCH, L"STATIC", L"", SS_OWNERDRAW, 0, ID_SREAD);
@@ -694,8 +735,10 @@ static void layout(void)
     place(ID_ALIST, m, top + S(10), w - 2 * m, bottom - top - S(10) - S(82));
     fit_columns(ID_ALIST, w - 2 * m, 16, 25, 24, 35);
     y = bottom - S(72);
-    for (i = 0; i < 4; i++)
-        place(ID_AADD + i, i == 3 ? w - m - S(100) : m + i * S(98), y, i == 3 ? S(100) : S(90), bh);
+    for (i = 0; i < 3; i++) place(ID_AADD + i, m + i * S(92), y, S(84), bh);
+    place(ID_APLAY, w - m - S(64), y, S(64), bh);
+    place(ID_ASOUND, w - m - S(230), y + S(2), S(158), S(320));     /* height of the open list */
+    place(ID_ASOUNDL, w - m - S(280), y + S(6), S(48), S(20));
     place(ID_AAUTO, m, y + S(40), w - 2 * m, S(22));
 
     y = top + (bottom - top - S(180)) / 2;
@@ -792,7 +835,8 @@ static void on_command(int id, int code)
     case ID_AADD: alarm_edit(0); break;
     case ID_AEDIT: alarm_edit(alarm_selected()); break;
     case ID_ADEL: alarm_delete(); break;
-    case ID_ATEST: sound_play(); break;
+    case ID_APLAY: if (g_previewing) preview_stop(); else preview(); break;
+    case ID_ASOUND: if (code == CBN_SELCHANGE) sound_pick(); break;
     case ID_AAUTO:
         if (!autostart_set(IsDlgButtonChecked(g_main, ID_AAUTO)))
             MessageBoxW(g_main, L"Windows did not allow that setting to be changed.", APP, MB_ICONWARNING);
@@ -858,6 +902,7 @@ static LRESULT CALLBACK main_proc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_TIMER:
         if (w == T_TICK) tick();
         else if (w == T_STOPWATCH) watch_refresh();
+        else if (w == T_PREVIEW) preview_stop();
         return 0;
     case WM_SETTINGS_CHANGED:           /* the agent rang or moved something */
         if (store_begin(&g_cfg)) store_end(&g_cfg, FALSE);

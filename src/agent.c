@@ -24,7 +24,6 @@ enum { ID_RTEXT = 100, ID_RSTOP, ID_RSNOOZE5, ID_RSNOOZE10, ID_MOPEN = 200, ID_M
 #define TIMER_ID 0                      /* alarms are numbered from 1 */
 #define RING_IF_LATE_BY UTC_HOUR        /* older than this: show, don't ring */
 #define SOUND_LIMIT_MS (10 * 60 * 1000)
-#define SOUND_EVERY_MS 3400
 #define WAKE_EARLY (30 * UTC_SEC)       /* lets audio devices come back first */
 #define CHECK_MS 60000
 
@@ -258,8 +257,7 @@ static void ring_add(int id, const wchar_t *label, Utc due, Utc now)
             g_sounding = TRUE;
             /* Keep the PC awake and turn the screen on until it is answered. */
             SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
-            sound_play();
-            SetTimer(g_main, T_SOUND, SOUND_EVERY_MS, NULL);
+            SetTimer(g_main, T_SOUND, sound_play(g_cfg.sound), NULL);
         }
     }
     ring_refresh();
@@ -414,7 +412,7 @@ static LRESULT CALLBACK main_proc(HWND h, UINT m, WPARAM w, LPARAM l)
     switch (m) {
     case WM_TIMER:
         if (w == T_TICK) tick();
-        else if (now_ms() < g_soundUntil) sound_play();
+        else if (g_sounding && now_ms() < g_soundUntil) SetTimer(h, T_SOUND, sound_play(g_cfg.sound), NULL);
         else stop_sound();              /* the window stays until answered */
         return 0;
     case WM_SETTINGS_CHANGED: tick(); return 0;

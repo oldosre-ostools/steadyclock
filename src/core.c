@@ -275,6 +275,8 @@ void config_load(Config *c, const wchar_t *path)
     c->timerSnooze    = get_utc(L"general", L"timerSnooze", path);
     c->watchStart     = get_utc(L"general", L"watchStart", path);
     c->watchTotalMs   = get_utc(L"general", L"watchTotalMs", path);
+    get_text(L"general", L"sound", c->sound, SOUND_LEN, path);
+    if (!c->sound[0]) str_copy(c->sound, SOUND_LEN, L"harp");
     c->onlyPinned     = get_int(L"general", L"onlyPinned", 0, 0, 1, path);
     c->askedAutostart = get_int(L"general", L"askedAutostart", 0, 0, 1, path);
     c->nextId         = get_int(L"general", L"nextId", 1, 1, 0x7FFFFFFF, path);
@@ -324,6 +326,7 @@ BOOL config_save(const Config *c, const wchar_t *path)
     PUT(L"\xFEFF[general]\r\ntimer=%d\r\ntimerEnd=%I64u\r\ntimerPausedMs=%d\r\ntimerSnooze=%I64u\r\n",
         c->timerSeconds, c->timerEnd, c->timerPausedMs, c->timerSnooze);
     PUT(L"watchStart=%I64u\r\nwatchTotalMs=%I64u\r\n", c->watchStart, c->watchTotalMs);
+    PUT(L"sound=%ls\r\n", c->sound);
     PUT(L"onlyPinned=%d\r\naskedAutostart=%d\r\nnextId=%d\r\nalarms=%d\r\n",
         c->onlyPinned, c->askedAutostart, c->nextId, c->count);
     for (i = 0; i < c->count; i++) {

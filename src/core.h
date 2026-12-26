@@ -23,6 +23,7 @@ typedef ULONGLONG Utc;              /* 100 ns units since 1601, like FILETIME */
 #define MAX_PINS    64
 #define LABEL_LEN   64
 #define ZONE_LEN    128
+#define SOUND_LEN   16
 #define ALL_DAYS    0x7F
 #define WEEKDAYS    0x3E            /* bit 0 = Sunday ... bit 6 = Saturday */
 #define WEEKENDS    0x41
@@ -47,6 +48,7 @@ typedef struct {
     Utc      timerSnooze;
     Utc      watchStart;            /* stopwatch: 0 when stopped */
     ULONGLONG watchTotalMs;         /* time from earlier runs */
+    wchar_t  sound[SOUND_LEN];      /* a key from sound_choice */
     BOOL     onlyPinned;
     BOOL     askedAutostart;
     int      pinCount;
@@ -114,7 +116,13 @@ BOOL launch(const wchar_t *file);       /* starts a program from our folder */
 /* A steady counter that ignores clock changes and keeps going in sleep. */
 LONGLONG now_ms(void);
 
-void sound_play(void);                  /* one round of the alarm, about 3 s */
+/* The i-th sound on offer: the built-in ones, then those Windows has. FALSE
+ * past the end. key is what the settings store, name is what people see. */
+BOOL sound_choice(int i, wchar_t *key, size_t nk, wchar_t *name, size_t nn);
+/* A complete WAV file; free with HeapFree. An unknown or missing sound gives
+ * the default one instead, so an alarm is never silent. */
+BYTE *sound_load(const wchar_t *key, DWORD *size, UINT *ms);
+UINT sound_play(const wchar_t *key);    /* one round; returns its length in ms */
 void sound_stop(void);
 
 typedef struct {

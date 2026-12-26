@@ -2,6 +2,8 @@
  * and time zone, so results do not depend on the machine running them. */
 #include "../src/core.h"
 #include <stdio.h>
+#include <stdlib.h>
+#include <math.h>
 
 static int failed, checks;
 #define CHECK(x) do { checks++; if (!(x)) { failed++; printf("FAIL line %d: %s\n", __LINE__, #x); } } while (0)
@@ -128,7 +130,7 @@ static void test_config(void)
     lstrcpyW(C.alarms[0].label, L"  \"Caf\x00E9\" \x65E5\x672C; a=b [x] ");
     C.alarms[0].next = 134000000000000000ULL;
     C.alarms[1].on = FALSE; C.alarms[1].snooze = 1234567890123ULL;
-    C.timerSeconds = 90; C.timerEnd = 42; C.timerPausedMs = 777; C.timerSnooze = 9;
+    C.timerSeconds = 90; C.timerEnd = 42; C.timerPausedMs = 777; C.timerSnooze = 9; lstrcpyW(C.sound, L"windows10");
     C.watchStart = 11; C.watchTotalMs = 5000000000ULL; C.alarms[0].lastDue = 7; C.nextId = 40; C.alarms[1].id = 25;
     C.onlyPinned = C.askedAutostart = TRUE;
     lstrcpyW(C.pins[C.pinCount++], L"Tokyo Standard Time");
@@ -140,6 +142,7 @@ static void test_config(void)
     CHECK(!lstrcmpW(r.alarms[0].label, C.alarms[0].label));
     CHECK(r.timerSeconds == 90 && r.timerEnd == 42 && r.timerPausedMs == 777 && r.timerSnooze == 9);
     CHECK(r.onlyPinned && r.askedAutostart);
+    CHECK(!lstrcmpW(r.sound, L"windows10"));
     CHECK(r.watchStart == 11 && r.watchTotalMs == 5000000000ULL && r.alarms[0].lastDue == 7);
     CHECK(r.nextId == 40 && r.alarms[0].id == 1 && r.alarms[1].id == 25);
     CHECK(r.pinCount == 1 && !lstrcmpW(r.pins[0], L"Tokyo Standard Time"));
@@ -204,6 +207,52 @@ static void test_store(void)
     DeleteFileW(path);
 }
 
+/* Every built-in sound must be a valid WAV that is loud, does not clip, and starts and
+ * ends at silence so that repeats join up. With a folder name on the command
+ * line the sounds are also written there, to listen to. */
+static void test_sounds(const wchar_t *dir)
+{
+    wchar_t key[SOUND_LEN], name[40], path[MAX_PATH];
+    int i;
+    for (i = 0; sound_choice(i, key, SOUND_LEN, name, 40); i++) {
+        DWORD size = 0, k, frames, wrote;
+        UINT ms = 0;
+        ULONGLONG t = GetTickCount64();
+        BYTE *w = sound_load(key, &size, &ms);
+        const short *s = (const short *)(w + 44);
+        int peak = 0;
+        double sum = 0;
+        t = GetTickCount64() - t;
+        CHECK(w && ms >= 200 && size > 44);
+        if (!w) continue;
+        if (!wcsncmp(key, L"windows", 7)) { HeapFree(GetProcessHeap(), 0, w); continue; }   /* not ours to judge */
+        CHECK(ms > 2000 && ms < 10000);
+        frames = (size - 44) / 4;
+        CHECK(frames * 1000.0 / 44100 - ms < 2);
+        for (k = 0; k < 2 * frames; k++) { peak = max(peak, abs(s[k])); sum += (double)s[k] * s[k]; }
+        CHECK(peak > 18000 && peak < 32000);
+        CHECK(abs(s[0]) < 100 && abs(s[2 * frames - 1]) < 100);
+        printf("  %-12ls %5u ms, peak %5d, average level %5.0f, made in %d ms\n", name, ms, peak, sqrt(sum / (2.0 * frames)), (int)t);
+        if (dir) {
+            HANDLE f;
+            wsprintfW(path, L"%s\\%s.wav", dir, name);
+            f = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+            CHECK(f != INVALID_HANDLE_VALUE && WriteFile(f, w, size, &wrote, NULL));
+            CloseHandle(f);
+        }
+        HeapFree(GetProcessHeap(), 0, w);
+    }
+    CHECK(i >= 6);
+    {   /* unknown or missing sounds fall back to the default */
+        DWORD a, b, c;
+        UINT ms;
+        BYTE *x = sound_load(L"harp", &a, &ms), *y = sound_load(L"nonsense", &b, &ms);
+        CHECK(x && y && a == b && !memcmp(x, y, a));
+        y = sound_load(L"windows99", &c, &ms);
+        CHECK(y && a == c && !memcmp(x, y, a));
+    }
+}
+
 static const Zone *find(const Zone *z, int n, const wchar_t *key)
 {
     int i;
@@ -235,7 +284,7 @@ static void test_zones(const Zone *z, int n)
     CHECK(t && !zone_matches(t, L"tokyo"));
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     Zone *z;
     int n = zones_load(&z);
@@ -243,6 +292,11 @@ int main(void)
     if (!e) { printf("FAIL: Eastern Standard Time not found among %d zones\n", n); return 1; }
     NY = e->tz;
     test_days(); test_dst(); test_update(); test_config(); test_store(); test_zones(z, n);
+    {
+        wchar_t dir[MAX_PATH - 50];
+        if (argc > 1) MultiByteToWideChar(CP_ACP, 0, argv[1], -1, dir, ARRAYSIZE(dir));
+        test_sounds(argc > 1 ? dir : NULL);
+    }
     printf("%d checks, %d failed (%d time zones)\n", checks, failed, n);
     return failed != 0;
 }

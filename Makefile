@@ -10,7 +10,7 @@ ALIBS    = -lshell32 -lwinmm -lgdi32 -luser32
 ULIBS    = -lcomctl32 -lshell32 -lshlwapi -lwinmm -ladvapi32 -lgdi32 -luser32
 HDR      = src/core.h src/resource.h
 RES      = src/common.rc src/app.manifest src/app.ico src/resource.h
-TEST     = tests/test_core.c src/core.c src/zones.c
+TEST     = tests/test_core.c src/core.c src/zones.c src/sound.c
 B        = build
 L        = build/linux
 WINE    ?= wine
@@ -56,14 +56,14 @@ $(L)/steadyclock-agent: $(AGENT) $(HDR) $(L)/agent.res
 
 $(B)/test_core.exe: $(TEST) src/core.h
 	@mkdir -p $(B)
-	$(CROSS)gcc $(CFLAGS) $(WARN) -static -o $@ $(TEST) -lshell32
+	$(CROSS)gcc $(CFLAGS) $(WARN) -static -o $@ $(TEST) -lshell32 -lwinmm
 
 test: $(B)/test_core.exe
 	$(WINE) $<
 
 $(B)/linux/test_core.exe: $(TEST) src/core.h
 	@mkdir -p $(B)/linux
-	winegcc $(CFLAGS) $(WARN) -mno-cygwin -mconsole -o $@ $(TEST) -lshell32 -luser32 -ladvapi32
+	winegcc $(CFLAGS) $(WARN) -mno-cygwin -mconsole -o $@ $(TEST) -lshell32 -lwinmm -luser32 -ladvapi32
 
 test-linux: $(B)/linux/test_core.exe
 	$<
